@@ -1,0 +1,81 @@
+name: Package Galon catalogue preview as text assets
+on:
+  push:
+    branches:
+      - galon/catalogue-recovery-test-20261212
+    paths:
+      - .github/workflows/galon-catalogue-text-preview.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    if: github.ref == 'refs/heads/galon/catalogue-recovery-test-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: galon/catalogue-normalized-20261212
+      - name: Build compact JSON photo packs
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import base64, json, shutil
+          root = Path('.')
+          files = sorted((root / 'images').glob('*.jpg'))
+          assert len(files) == 375
+          output = root / 'media-packs'
+          output.mkdir()
+          mapping = {}
+          pack = {}
+          count = 0
+          pack_bytes = 0
+          def flush():
+              global count, pack, pack_bytes
+              if not pack: return
+              path = f'media-packs/pack-{count:03d}.json'
+              for key in pack: mapping[key] = path
+              (root / path).write_text(json.dumps(pack, separators=(',', ':')), encoding='utf-8')
+              count += 1
+              pack = {}
+              pack_bytes = 0
+          for path in files:
+              raw = path.read_bytes()
+              assert raw.startswith(b'\xff\xd8\xff')
+              key = path.as_posix()
+              value = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')
+              size = len(value) + len(key) + 10
+              if pack and pack_bytes + size > 220000: flush()
+              assert size < 500000
+              pack[key] = value
+              pack_bytes += size
+          flush()
+          (root / 'media-index.json').write_text(json.dumps(mapping, separators=(',', ':')), encoding='utf-8')
+          rows = json.loads((root / 'catalogue.json').read_text(encoding='utf-8'))
+          assert len(rows) == 502
+          assert sum(bool(row['image']) for row in rows) == 494
+          assert all(x in mapping for row in rows for x in ([row['image']] if row['image'] else []) + row['images'])
+          p = root / 'app.js'
+          s = p.read_text(encoding='utf-8')
+          assert 'im.src=src;' in s
+          helper = 'const imagePacks=new Map();let imageIndex;function loadPhoto(src){imageIndex??=fetch("media-index.json").then(r=>{if(!r.ok)throw Error("index");return r.json()});return imageIndex.then(m=>{const path=m[src];if(!path)throw Error("missing photo");if(!imagePacks.has(path))imagePacks.set(path,fetch(path).then(r=>{if(!r.ok)throw Error("pack");return r.json()}));return imagePacks.get(path).then(pack=>{if(!pack[src])throw Error("missing photo");return pack[src]})})}'
+          s = helper + '\n' + s.replace('im.src=src;', 'loadPhoto(src).then(uri=>{im.src=uri}).catch(()=>im.replaceWith(photo(null,name)));')
+          p.write_text(s, encoding='utf-8')
+          shutil.rmtree(root / 'images')
+          stats = json.loads((root / 'validation.json').read_text(encoding='utf-8'))
+          stats['text_packs'] = count
+          stats['packaged_photos'] = len(mapping)
+          (root / 'validation.json').write_text(json.dumps(stats), encoding='utf-8')
+          assets = [p for p in root.rglob('*') if p.is_file() and '.git' not in p.parts]
+          assert len(assets) <= 512 and max(p.stat().st_size for p in assets) <= 2 * 1024**2 and sum(p.stat().st_size for p in assets) <= 10 * 1024**2
+          print(json.dumps(stats))
+          PY
+          node --check app.js
+      - name: Push a dedicated text-only preview branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "test: package validated photos into text-only preview assets"
+          git push origin HEAD:refs/heads/galon/catalogue-text-preview-20261212
