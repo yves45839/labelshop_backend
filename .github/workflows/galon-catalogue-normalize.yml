@@ -1,0 +1,81 @@
+name: Normalize Galon catalogue test images
+on:
+  push:
+    branches:
+      - galon/catalogue-recovery-test-20261212
+    paths:
+      - .github/workflows/galon-catalogue-normalize.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  normalize:
+    if: github.ref == 'refs/heads/galon/catalogue-recovery-test-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install image decoder
+        run: python -m pip install 'Pillow>=11,<13'
+      - name: Validate and normalize JPEG images
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          import json, shutil, tempfile
+          source = Path('galon-catalogue-test')
+          target = Path('normalized-preview')
+          shutil.copytree(source, target, ignore=shutil.ignore_patterns('images'))
+          (target / 'images').mkdir()
+          mapping = {}
+          failures = []
+          for img in sorted((source / 'images').iterdir()):
+              try:
+                  with Image.open(img) as raw:
+                      im = ImageOps.exif_transpose(raw)
+                      im.thumbnail((1200, 1200))
+                      if im.mode in ('RGBA', 'LA') or 'transparency' in im.info:
+                          fg = im.convert('RGBA')
+                          bg = Image.new('RGBA', fg.size, 'white')
+                          bg.alpha_composite(fg)
+                          im = bg.convert('RGB')
+                      else:
+                          im = im.convert('RGB')
+                      dest = target / 'images' / (img.stem + '.jpg')
+                      im.save(dest, 'JPEG', quality=85, optimize=True)
+                      with Image.open(dest) as check:
+                          check.verify()
+                      mapping['images/' + img.name] = 'images/' + dest.name
+              except Exception as exc:
+                  failures.append({'image': img.name, 'error': type(exc).__name__})
+          rows = json.loads((target / 'catalogue.json').read_text(encoding='utf-8'))
+          for row in rows:
+              row['image'] = mapping.get(row.get('image'))
+              row['images'] = [mapping[x] for x in row['images'] if x in mapping]
+          count = sum(bool(row['image']) for row in rows)
+          assert len(rows) == 502 and len({row['slug'] for row in rows}) == 502
+          assert all((target / x).is_file() for row in rows for x in ([row['image']] if row['image'] else []) + row['images'])
+          (target / 'catalogue.json').write_text(json.dumps(rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+          page = target / 'index.html'
+          page.write_text(page.read_text(encoding='utf-8').replace('494 avec une photo principale retrouvée', f'{count} avec une photo principale normalisée'), encoding='utf-8')
+          stats = {'products': len(rows), 'with_primary_image': count, 'normalized_files': len(mapping), 'failures': failures}
+          (target / 'validation.json').write_text(json.dumps(stats, ensure_ascii=False), encoding='utf-8')
+          sizes = [p.stat().st_size for p in target.rglob('*') if p.is_file()]
+          assert len(sizes) <= 512 and max(sizes) <= 2 * 1024**2 and sum(sizes) <= 10 * 1024**2
+          print(json.dumps(stats))
+          PY
+      - name: Commit only the test artefacts to a dedicated branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git worktree add --detach /tmp/galon-normalized 6620ca0579d12c0402987aa0a2dae7a567923430
+          rsync -a --delete --exclude=.git normalized-preview/ /tmp/galon-normalized/
+          cd /tmp/galon-normalized
+          git add -A
+          git commit -m "test: normalize original catalogue photos and verify manifest"
+          git push origin HEAD:refs/heads/galon/catalogue-normalized-20261212
