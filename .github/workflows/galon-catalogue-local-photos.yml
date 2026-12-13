@@ -1,0 +1,97 @@
+name: Build self-contained Galon catalogue photo preview
+on:
+  push:
+    branches:
+      - galon/catalogue-recovery-test-20261212
+    paths:
+      - .github/workflows/galon-catalogue-local-photos.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    if: github.ref == 'refs/heads/galon/catalogue-recovery-test-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6fa07ec0edf4145a0ec787eb03d0cbab94f4ce9a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'Pillow>=11,<13'
+      - name: Produce self-contained ZIP with verified local photo tiles
+        run: |
+          python - <<'PY'
+          import base64, hashlib, io, json, re, zipfile
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          src = Path('.')
+          originals = sorted((src / 'images').glob('*.jpg'))
+          assert len(originals) == 375
+          rows = json.loads((src / 'catalogue.json').read_text())
+          assert len(rows) == 502 and sum(bool(p['image']) for p in rows) == 494
+          mapping = {p.as_posix(): f's{i//100} t{i%100}' for i,p in enumerate(originals)}
+          assert all(ref in mapping for p in rows for ref in ([p['image']] if p['image'] else []) + p['images'])
+          for p in rows:
+              p['image'] = mapping.get(p['image'])
+              p['images'] = [mapping[ref] for ref in p['images']]
+          html = (src / 'index.html').read_text().replace('494 avec une photo principale normalisée', '494 avec une vignette locale').replace('Prix et stocks non validés : aucune commande ne peut être passée ici.', 'Les photographies miniatures sont intégrées à cet aperçu Galon, sans appel externe. Prix et stocks non validés : aucune commande ne peut être passée ici.')
+          js = (src / 'app.js').read_text()
+          start = js.index('function photo(')
+          end = js.index('function detail(', start)
+          js = js[:start] + 'function photo(src,name){if(!src||!/^s[0-3] t[0-9]{1,2}$/.test(src)){let n=make("div","Photo non retrouvée");n.className="missing";return n}const n=document.createElement("div");n.className="photo sprite "+src;n.setAttribute("role","img");n.setAttribute("aria-label",name);return n}' + js[end:]
+          css = (src / 'style.css').read_text() + '\n.photo.sprite{width:100%;max-width:180px;height:auto;aspect-ratio:1;flex:none;background-repeat:no-repeat;background-size:1000% 1000%;margin:0 auto 12px}#dimages .sprite{max-width:220px;}'
+          for i in range(4):
+              css += f'.s{i}' + '{background-image:url("photos-' + str(i) + '.jpg")}'
+          for i in range(100):
+              css += f'.t{i}' + '{background-position:' + f'{(i%10)*100/9:.8f}% {(i//10)*100/9:.8f}%' + '}'
+          fixed = {'index.html':html.encode(), 'app.js':js.encode(), 'style.css':css.encode(), 'catalogue.json':json.dumps(rows,ensure_ascii=False,separators=(',',':')).encode(), 'robots.txt':b'User-agent: *\nDisallow: /\n'}
+          Path('/tmp/galon-preview-app.js').write_text(js)
+          def build(edge, quality):
+              sheets = [Image.new('RGB',(10*edge,10*edge),'white') for _ in range(4)]
+              for i,p in enumerate(originals):
+                  with Image.open(p) as im:
+                      thumb = ImageOps.contain(im.convert('RGB'),(edge,edge),Image.Resampling.LANCZOS)
+                      x = (i%100%10)*edge + (edge-thumb.width)//2
+                      y = (i%100//10)*edge + (edge-thumb.height)//2
+                      sheets[i//100].paste(thumb,(x,y))
+              files = dict(fixed)
+              for i, im in enumerate(sheets):
+                  buf=io.BytesIO()
+                  im.save(buf,format='JPEG',quality=quality,optimize=True,progressive=False)
+                  data=buf.getvalue()
+                  with Image.open(io.BytesIO(data)) as check: check.verify()
+                  files[f'photos-{i}.jpg']=data
+              out=io.BytesIO()
+              with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+                  for name,data in files.items(): z.writestr(name,data)
+              return out.getvalue(), files
+          result=None
+          for edge,quality in [(128,78),(112,76),(112,65),(96,72),(96,60),(80,65),(80,50),(64,50),(56,45)]:
+              archive, files=build(edge,quality)
+              print('tile',edge,'quality',quality,'zip bytes',len(archive))
+              if len(archive)<=380000:
+                  result=(edge,quality,archive,files);break
+          assert result is not None, 'ZIP exceeds connector upload limit'
+          edge,quality,archive,files=result
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              assert z.testzip() is None and set(z.namelist())==set(files)
+          out=Path('/tmp/local-catalogue-artifact');out.mkdir()
+          (out/'preview-archive.b64').write_text(base64.b64encode(archive).decode('ascii'))
+          validation={'products':502,'primary_photos':494,'unique_photos':375,'local_jpeg_sheets':4,'tile_pixels':edge,'jpeg_quality':quality,'zip_bytes':len(archive),'sha256':hashlib.sha256(archive).hexdigest(),'files':list(files),'external_image_requests':False}
+          (out/'validation.json').write_text(json.dumps(validation))
+          print(json.dumps(validation))
+          PY
+          node --check /tmp/galon-preview-app.js
+      - name: Store test archive in dedicated branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git worktree add --detach /tmp/galon-local-photo-package HEAD
+          rsync -a --delete --exclude=.git /tmp/local-catalogue-artifact/ /tmp/galon-local-photo-package/
+          cd /tmp/galon-local-photo-package
+          git add -A
+          git commit -m "test: verified self-contained catalogue archive with local image tiles"
+          git push origin HEAD:refs/heads/galon/catalogue-local-photos-20261213
