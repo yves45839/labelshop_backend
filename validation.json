@@ -1,1 +1,1 @@
-{"products": 502, "with_primary_image": 494, "normalized_files": 375, "failures": []}
+{"products": 502, "primary_photos": 494, "unique_photos": 375, "local_jpeg_sheets": 4, "tile_pixels": 112, "jpeg_quality": 65, "zip_bytes": 361988, "sha256": "49a0226ae9b2f18e42e31e863b24555ac4139937247538d9dc10d672d4bee305", "files": ["index.html", "app.js", "style.css", "catalogue.json", "robots.txt", "photos-0.jpg", "photos-1.jpg", "photos-2.jpg", "photos-3.jpg"], "external_image_requests": false}
